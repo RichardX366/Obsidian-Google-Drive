@@ -5,11 +5,13 @@ interface RequestOptions {
 	body?: BodyInit;
 	headers?: Record<string, string>;
 	json?: unknown;
+	multipart?: { metadata: unknown; media: ArrayBuffer; mediaType?: string };
 }
 
 interface DriveResponse {
 	readonly ok: boolean;
 	readonly status: number;
+	readonly headers: Record<string, string>;
 	arrayBuffer(): Promise<ArrayBuffer>;
 	json<T>(): Promise<T>;
 	text(): Promise<string>;
@@ -22,6 +24,30 @@ const serializeBody = async (
 		return {
 			body: JSON.stringify(options.json),
 			contentType: 'application/json',
+		};
+	}
+
+	if (options.multipart) {
+		const { metadata, media, mediaType } = options.multipart;
+		const boundary = `ogd-${Date.now().toString(36)}-${Math.random()
+			.toString(36)
+			.slice(2)}`;
+		const encoder = new TextEncoder();
+		const head = encoder.encode(
+			`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
+				JSON.stringify(metadata) +
+				`\r\n--${boundary}\r\nContent-Type: ${mediaType || 'application/octet-stream'}\r\n\r\n`,
+		);
+		const tail = encoder.encode(`\r\n--${boundary}--`);
+		const body = new Uint8Array(
+			head.byteLength + media.byteLength + tail.byteLength,
+		);
+		body.set(head, 0);
+		body.set(new Uint8Array(media), head.byteLength);
+		body.set(tail, head.byteLength + media.byteLength);
+		return {
+			body: body.buffer,
+			contentType: `multipart/related; boundary=${boundary}`,
 		};
 	}
 
@@ -50,6 +76,7 @@ const serializeBody = async (
 const toDriveResponse = (response: RequestUrlResponse): DriveResponse => ({
 	ok: response.status >= 200 && response.status < 300,
 	status: response.status,
+	headers: response.headers,
 	arrayBuffer: async () => response.arrayBuffer,
 	json: async <T>() => response.json as T,
 	text: async () => response.text,
@@ -85,7 +112,7 @@ export const getDriveAgent = (t: ObsidianGoogleDrive) => {
 			});
 
 			if (result.status < 200 || result.status >= 300) {
-				new Notice(`Error: ${result.text}`);
+				new Notice(`Error: ${result.text.slice(0, 300)}`);
 				throw new Error(
 					`Request failed with status ${result.status}: ${result.text}`,
 				);
@@ -108,6 +135,8 @@ export const getDriveAgent = (t: ObsidianGoogleDrive) => {
 			send('POST', path, options),
 		patch: (path: string, options?: RequestOptions) =>
 			send('PATCH', path, options),
+		put: (path: string, options?: RequestOptions) =>
+			send('PUT', path, options),
 		delete: (path: string, options?: RequestOptions) =>
 			send('DELETE', path, options),
 	};

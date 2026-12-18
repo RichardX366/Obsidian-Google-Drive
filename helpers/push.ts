@@ -3,6 +3,8 @@ import { Modal, Notice, setIcon, Setting, TFile, TFolder } from 'obsidian';
 import {
 	batchAsync,
 	fileNameFromPath,
+	describeError,
+	findByPaths,
 	folderMimeType,
 	foldersToBatches,
 	getSyncMessage,
@@ -174,10 +176,7 @@ export class ConfirmUndoModal extends Modal {
 	}
 
 	async handleDelete(paths: string[]) {
-		const files = await this.t.drive.searchFiles({
-			include: ['id', 'mimeType', 'properties', 'modifiedTime'],
-			matches: paths.map((path) => ({ properties: splitPath(path) })),
-		});
+		const files = await findByPaths(this.t.drive, paths);
 		if (!files) {
 			new Notice('An error occurred fetching Google Drive files.');
 			return;
@@ -186,6 +185,14 @@ export class ConfirmUndoModal extends Modal {
 		const pathToFile = Object.fromEntries(
 			files.map((file) => [unSplitPath(file.properties), file]),
 		);
+
+		const { driveIdToPath } = this.t.settings;
+		Object.entries(driveIdToPath).forEach(([id, path]) => {
+			if (paths.includes(path)) delete driveIdToPath[id];
+		});
+		files.forEach((file) => {
+			driveIdToPath[file.id] = unSplitPath(file.properties);
+		});
 
 		const deletedFolders = paths.filter(
 			(path) => pathToFile[path]?.mimeType === folderMimeType,
@@ -202,13 +209,15 @@ export class ConfirmUndoModal extends Modal {
 		}
 
 		const deletedFiles = paths.filter(
-			(path) => pathToFile[path]?.mimeType !== folderMimeType,
+			(path) =>
+				pathToFile[path] &&
+				pathToFile[path].mimeType !== folderMimeType,
 		);
 
 		await batchAsync(
 			deletedFiles.map((path) => async () => {
 				const onlineFile = await this.t.drive
-					.getFile(this.filePathToId[path] as string)
+					.getFile(pathToFile[path]!.id)
 					.arrayBuffer();
 				if (!onlineFile) {
 					new Notice(
@@ -308,27 +317,61 @@ export const push = async (
 		);
 
 		if (deletes.length) {
-			const idsToDelete = deletes.map(([path]) => {
-				const id = pathsToIds[path];
-				return id;
-			});
-			if (idsToDelete.some((id) => !id)) {
-				new Notice(
-					'Could not identify all Google Drive files to delete.',
-				);
+			const deletedPaths = new Set(deletes.map(([path]) => path));
+			const found = await findByPaths(t.drive, [...deletedPaths]);
+			if (!found) {
+				new Notice('An error occurred fetching Google Drive files.');
 				return;
 			}
 
-			const uniqueIds = [...new Set(idsToDelete as string[])];
+			const knownIds = Object.entries(t.settings.driveIdToPath)
+				.filter(([_, path]) => deletedPaths.has(path))
+				.map(([id]) => id);
+			const uniqueIds = [
+				...new Set([...knownIds, ...found.map(({ id }) => id)]),
+			];
 			const deleteRequest = await t.drive.batchDelete(uniqueIds);
 			if (!deleteRequest) {
 				new Notice('An error occurred deleting Google Drive files.');
 				return;
 			}
 			uniqueIds.forEach((id) => delete t.settings.driveIdToPath[id]);
+			deletedPaths.forEach((path) => delete pathsToIds[path]);
 		}
 
 		syncNotice.setMessage('Syncing (33%)');
+
+		const failures = new Map<string, unknown>();
+		const attempt = async (path: string, action: () => Promise<void>) => {
+			try {
+				await action();
+				delete t.settings.operations[path];
+			} catch (error) {
+				failures.set(path, error);
+				console.error(`Google Drive push failed for ${path}`, error);
+			}
+		};
+		const skipIfParentFailed = (path: string) => {
+			for (const failed of failures.keys()) {
+				if (path.startsWith(failed + '/')) {
+					throw new Error(`Skipped because "${failed}" failed`);
+				}
+			}
+		};
+		const uploadNote = async (note: TFile) => {
+			const id = await t.drive.uploadFile(
+				await vault.readBinary(note),
+				note.name,
+				note.parent ? pathsToIds[note.parent.path] : undefined,
+				{
+					properties: splitPath(note.path),
+					modifiedTime: new Date().toISOString(),
+				},
+			);
+			if (!id) throw new Error('Google Drive did not return a file ID');
+			t.settings.driveIdToPath[id] = note.path;
+			pathsToIds[note.path] = id;
+		};
 
 		if (creates.length) {
 			let completed = 0;
@@ -343,30 +386,38 @@ export const push = async (
 
 				for (const batch of batches) {
 					await batchAsync(
-						batch.map((folder) => async () => {
-							const id = await t.drive.createFolder({
-								name: folder.name,
-								parent: folder.parent
-									? pathsToIds[folder.parent.path]
-									: undefined,
-								properties: splitPath(folder.path),
-								modifiedTime: new Date().toISOString(),
-							});
-							if (!id) {
-								new Notice(
-									'An error occurred creating Google Drive folders.',
-								);
-								return;
-							}
+						batch.map(
+							(folder) => () =>
+								attempt(folder.path, async () => {
+									skipIfParentFailed(folder.path);
+									const id = await t.drive.createFolder({
+										name: folder.name,
+										parent: folder.parent
+											? pathsToIds[folder.parent.path]
+											: undefined,
+										properties: splitPath(folder.path),
+										modifiedTime: new Date().toISOString(),
+									});
+									if (!id) {
+										throw new Error(
+											'Google Drive did not return a folder ID',
+										);
+									}
 
-							completed++;
-							syncNotice.setMessage(
-								getSyncMessage(33, 66, completed, files.length),
-							);
+									completed++;
+									syncNotice.setMessage(
+										getSyncMessage(
+											33,
+											66,
+											completed,
+											files.length,
+										),
+									);
 
-							t.settings.driveIdToPath[id] = folder.path;
-							pathsToIds[folder.path] = id;
-						}),
+									t.settings.driveIdToPath[id] = folder.path;
+									pathsToIds[folder.path] = id;
+								}),
+						),
 					);
 				}
 			}
@@ -374,30 +425,18 @@ export const push = async (
 			const notes = files.filter((file) => file instanceof TFile);
 
 			await batchAsync(
-				notes.map((note) => async () => {
-					const id = await t.drive.uploadFile(
-						new Blob([await vault.readBinary(note)]),
-						note.name,
-						note.parent ? pathsToIds[note.parent.path] : undefined,
-						{
-							properties: splitPath(note.path),
-							modifiedTime: new Date().toISOString(),
-						},
-					);
-					if (!id) {
-						new Notice(
-							'An error occurred creating Google Drive files.',
-						);
-						return;
-					}
+				notes.map(
+					(note) => () =>
+						attempt(note.path, async () => {
+							skipIfParentFailed(note.path);
+							await uploadNote(note);
 
-					completed++;
-					syncNotice.setMessage(
-						getSyncMessage(33, 66, completed, files.length),
-					);
-
-					t.settings.driveIdToPath[id] = note.path;
-				}),
+							completed++;
+							syncNotice.setMessage(
+								getSyncMessage(33, 66, completed, files.length),
+							);
+						}),
+				),
 			);
 		}
 
@@ -416,24 +455,33 @@ export const push = async (
 			);
 
 			await batchAsync(
-				files.map((file) => async () => {
-					const id = await t.drive.updateFile(
-						pathToId[file.path] as string,
-						new Blob([await vault.readBinary(file)]),
-						{ modifiedTime: new Date().toISOString() },
-					);
-					if (!id) {
-						new Notice(
-							'An error occurred modifying Google Drive files.',
-						);
-						return;
-					}
+				files.map(
+					(file) => () =>
+						attempt(file.path, async () => {
+							const id = pathToId[file.path];
+							if (!id) {
+								throw new Error(
+									'No Google Drive ID is known for this file. Run "Fix Google Drive paths", then push again',
+								);
+							}
 
-					completed++;
-					syncNotice.setMessage(
-						getSyncMessage(66, 99, completed, files.length),
-					);
-				}),
+							const updated = await t.drive.updateFile(
+								id,
+								await vault.readBinary(file),
+								{ modifiedTime: new Date().toISOString() },
+							);
+							if (!updated) {
+								throw new Error(
+									'Google Drive did not confirm the update',
+								);
+							}
+
+							completed++;
+							syncNotice.setMessage(
+								getSyncMessage(66, 99, completed, files.length),
+							);
+						}),
+				),
 			);
 		}
 
@@ -487,14 +535,14 @@ export const push = async (
 				if (pathsToIds[path]) {
 					await t.drive.updateFile(
 						pathsToIds[path],
-						new Blob([await adapter.readBinary(path)]),
+						await adapter.readBinary(path),
 						{ modifiedTime: new Date().toISOString() },
 					);
 					return;
 				}
 
 				const id = await t.drive.uploadFile(
-					new Blob([await adapter.readBinary(path)]),
+					await adapter.readBinary(path),
 					fileNameFromPath(path),
 					pathsToIds[path.split('/').slice(0, -1).join('/')],
 					{
@@ -514,19 +562,43 @@ export const push = async (
 			}),
 		);
 
-		await t.drive.updateFile(
+		const dataJsonId =
 			pathsToIds[
 				vault.configDir + '/plugins/google-drive-sync/data.json'
-			] as string,
-			new Blob([JSON.stringify(t.settings, null, 2)]),
-			{ modifiedTime: new Date().toISOString() },
-		);
+			];
+		if (dataJsonId) {
+			await t.drive.updateFile(
+				dataJsonId,
+				new Blob([JSON.stringify(t.settings, null, 2)]),
+				{ modifiedTime: new Date().toISOString() },
+			);
+		}
 
-		t.settings.operations = {};
+		t.settings.operations = Object.fromEntries(
+			Object.entries(t.settings.operations).filter(([path]) =>
+				failures.has(path),
+			),
+		);
 
 		if (!(await t.endSync(syncNotice, false))) return;
 
+		if (failures.size) {
+			const [path, error] = failures.entries().next().value as [
+				string,
+				unknown,
+			];
+			new Notice(
+				`Pushed with ${failures.size} failure(s); they stay staged. First: ${path}: ${describeError(error)} (details are in the developer console)`,
+				20_000,
+			);
+			return;
+		}
+
 		new Notice('Sync complete!');
+	} catch (error) {
+		console.error('Google Drive push failed', error);
+		new Notice(`Push failed: ${describeError(error)}`, 20_000);
+		await t.saveSettings().catch(() => undefined);
 	} finally {
 		if (t.syncing) t.abortSync(syncNotice);
 	}
