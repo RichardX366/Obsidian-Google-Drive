@@ -115,6 +115,40 @@ export const unSplitPath = (properties: Record<string, string>) => {
 	return path;
 };
 
+export const describeError = (error: unknown) => {
+	const message = error instanceof Error ? error.message : String(error);
+	return message.length > 300 ? message.slice(0, 300) + '…' : message;
+};
+
+export const findByPaths = async (
+	drive: Pick<ReturnType<typeof getDriveClient>, 'searchFiles'>,
+	paths: string[],
+) => {
+	const wanted = new Set(paths);
+	const unique = [...wanted];
+	const chunks: string[][] = [];
+	for (let i = 0; i < unique.length; i += 10) {
+		chunks.push(unique.slice(i, i + 10));
+	}
+
+	const results = await batchAsync(
+		chunks.map(
+			(chunk) => () =>
+				drive.searchFiles({
+					include: ['id', 'mimeType', 'properties', 'modifiedTime'],
+					matches: chunk.map((path) => ({
+						properties: splitPath(path),
+					})),
+				}),
+		),
+	);
+	if (results.some((result) => !result)) return;
+
+	return results
+		.flatMap((result) => result ?? [])
+		.filter(({ properties }) => wanted.has(unSplitPath(properties)));
+};
+
 export const getDriveClient = (t: ObsidianGoogleDrive) => {
 	const drive = getDriveAgent(t);
 
@@ -298,8 +332,46 @@ export const getDriveClient = (t: ObsidianGoogleDrive) => {
 		return folder.id;
 	};
 
+	const toArrayBuffer = (content: Blob | ArrayBuffer) =>
+		content instanceof ArrayBuffer ? content : content.arrayBuffer();
+
+	const MULTIPART_LIMIT = 5 * 1024 * 1024;
+
+	const uploadResumable = async (
+		method: 'post' | 'patch',
+		path: string,
+		metadata: object,
+		content: ArrayBuffer,
+		mediaType: string,
+	) => {
+		const type = mediaType || 'application/octet-stream';
+		const session = await drive[method](
+			`${path}?uploadType=resumable&fields=id`,
+			{
+				json: metadata,
+				headers: {
+					'X-Upload-Content-Type': type,
+					'X-Upload-Content-Length': String(content.byteLength),
+				},
+			},
+		);
+		const sessionUrl = Object.entries(session.headers).find(
+			([key]) => key.toLowerCase() === 'location',
+		)?.[1];
+		if (!sessionUrl) {
+			throw new Error('Google Drive did not return an upload URL');
+		}
+
+		return drive
+			.put(sessionUrl, {
+				body: content,
+				headers: { 'Content-Type': type },
+			})
+			.json<{ id: string }>();
+	};
+
 	const uploadFile = async (
-		file: Blob,
+		file: Blob | ArrayBuffer,
 		name: string,
 		parent?: string,
 		metadata?: Partial<Omit<FileMetadata, 'id'>>,
@@ -315,28 +387,36 @@ export const getDriveClient = (t: ObsidianGoogleDrive) => {
 			metadata.properties.vault = t.app.vault.getName();
 		}
 
-		const form = new FormData();
-		form.append(
-			'metadata',
-			new Blob(
-				[
-					JSON.stringify({
-						name,
-						mimeType: file.type,
-						parents: [parent],
-						...metadata,
-					}),
-				],
-				{ type: 'application/json' },
-			),
-		);
-		form.append('file', file);
+		const media = await toArrayBuffer(file);
+		const mediaType = file instanceof Blob ? file.type : '';
+		const fullMetadata = {
+			name,
+			...(mediaType ? { mimeType: mediaType } : {}),
+			parents: [parent],
+			...metadata,
+		};
 
-		const result = await drive
-			.post(`upload/drive/v3/files?uploadType=multipart&fields=id`, {
-				body: form,
-			})
-			.json<{ id: string }>();
+		const result =
+			media.byteLength > MULTIPART_LIMIT
+				? await uploadResumable(
+						'post',
+						'upload/drive/v3/files',
+						fullMetadata,
+						media,
+						mediaType,
+					)
+				: await drive
+						.post(
+							`upload/drive/v3/files?uploadType=multipart&fields=id`,
+							{
+								multipart: {
+									metadata: fullMetadata,
+									media,
+									mediaType,
+								},
+							},
+						)
+						.json<{ id: string }>();
 		if (!result) return;
 
 		return result.id;
@@ -344,26 +424,33 @@ export const getDriveClient = (t: ObsidianGoogleDrive) => {
 
 	const updateFile = async (
 		id: string,
-		newContent: Blob,
+		newContent: Blob | ArrayBuffer,
 		newMetadata: Partial<Omit<FileMetadata, 'id'>> = {},
 	) => {
-		const form = new FormData();
-		form.append(
-			'metadata',
-			new Blob([JSON.stringify(newMetadata)], {
-				type: 'application/json',
-			}),
-		);
-		form.append('file', newContent);
+		const media = await toArrayBuffer(newContent);
+		const mediaType = newContent instanceof Blob ? newContent.type : '';
 
-		const result = await drive
-			.patch(
-				`upload/drive/v3/files/${id}?uploadType=multipart&fields=id`,
-				{
-					body: form,
-				},
-			)
-			.json<{ id: string }>();
+		const result =
+			media.byteLength > MULTIPART_LIMIT
+				? await uploadResumable(
+						'patch',
+						`upload/drive/v3/files/${id}`,
+						newMetadata,
+						media,
+						mediaType,
+					)
+				: await drive
+						.patch(
+							`upload/drive/v3/files/${id}?uploadType=multipart&fields=id`,
+							{
+								multipart: {
+									metadata: newMetadata,
+									media,
+									mediaType,
+								},
+							},
+						)
+						.json<{ id: string }>();
 		if (!result) return;
 
 		return result.id;
@@ -449,7 +536,10 @@ export const getDriveClient = (t: ObsidianGoogleDrive) => {
 			);
 			if (
 				statuses.length !== batch.length ||
-				statuses.some((status) => status < 200 || status >= 300)
+				statuses.some(
+					(status) =>
+						status !== 404 && (status < 200 || status >= 300),
+				)
 			) {
 				return;
 			}
